@@ -13,7 +13,7 @@ encoder-decoder decoding on CPU:
 - **No padding** — attention is per-sequence, so variable-length prompts and
   batches waste no compute.
 - **Greedy and beam search** on top of the same paged cache.
-- **FP32 and BF16** (`torch.float32`, `torch.bfloat16`).
+- **FP32, BF16, and FP16** (`torch.float32`, `torch.bfloat16`, `torch.float16`).
 - **Frozen `torch.compile` on CPU** paired with [`vllm-cpu-attention`](https://github.com/ducviet00/vllm-cpu-attention) (`vllm_cpu_attn`). One dynamic graph covers decoder + lm head and one the encoder; Inductor weight-freezing packs the GEMMs of the frozen graphs (§4 lists which) into oneDNN's blocked layouts (BF16 `avx512_core_bf16` / AMX on modern x86, ACL on aarch64), while decoder self- and cross-attention run through opaque `torch.library.custom_op`s backed by `vllm_cpu_attn`. On x86 BF16 the decode graph also compiles with `mode="max-autotune"` (Inductor's C++ GEMM template where it beats oneDNN).
 
 The model (`vflorence/models/bart.py`) is a near-verbatim copy of the
@@ -30,14 +30,14 @@ placeholders; the decoder is unchanged.
 
 ### Non-goals / do not add without discussion
 
-- **CPU only** (`float32` and `bfloat16`), **BART and Florence-2 only**, **greedy and beam search only** (no multinomial sampling, no CUDA).
+- **CPU only** (`float32`, `bfloat16`, and `float16`), **BART and Florence-2 only**, **greedy and beam search only** (no multinomial sampling, no CUDA).
 - No quantization, prefix caching or chunked prefill.
 - **Single external kernel**: [`vllm-cpu-attention`](https://github.com/ducviet00/vllm-cpu-attention) (`vllm_cpu_attn`), wrapped in `vflorence/layers/attention.py`. Do not add other external kernels or fallback backends without explicit approval.
 
 ## 2. Environment
 
 - Python env: `.venv/bin/python` (Python >= 3.12, CPU PyTorch, `vllm-cpu-attn`, `transformers`, `safetensors`, `Pillow`, `xxhash`).
-- Dev CPU: AMD Ryzen 7 7840H (Zen 4) — has `avx512_bf16`, **no** AMX, **no** `avx512_fp16`. Prefer `bfloat16` or `float32`; never `float16`. Do not run heavy full benchmarks on this laptop (smoke tests / unit tests only); run full benchmarks on disposable GCP spot VMs (`spot-bench-gcp` skill: `bench-start axion` for `c4a-standard-8` and `bench-start xeon` for `c4-standard-8`, then `bench-stop` immediately when done).
+- Dev CPU: AMD Ryzen 7 7840H (Zen 4) — has `avx512_bf16`, **no** AMX, **no** `avx512_fp16` (`is_mkldnn_fp16_supported()` is False; `float16` works for unit tests, run `float16` benchmarks on GCP spot VMs). Do not run heavy full benchmarks on this laptop (smoke tests / unit tests only); run full benchmarks on disposable GCP spot VMs (`spot-bench-gcp` skill: `bench-start axion` for `c4a-standard-8` and `bench-start xeon` for `c4-standard-8`, then `bench-stop` immediately when done).
 - Install in a Python 3.12+ venv (the package is `vflorence/`; without an install, `PYTHONPATH=.` from the repo root works too):
   ```bash
   uv pip install -e .   # [tool.uv.sources]: CPU torch index + vllm-cpu-attn from git
@@ -111,12 +111,12 @@ and every frozen graph keeps its own packed copy; an unfrozen graph runs on the
 model's plain weights and adds none. Batch 1 is always its own graph (Dynamo's
 0/1 specialization). The rule (`ModelRunner._inductor_ctx`):
 
-| Graph | bf16 x86 | bf16 aarch64 | fp32 (both) |
-|---|---|---|---|
-| Decode, batch 1 | frozen + max-autotune | unfrozen | unfrozen |
-| Decode, batch >= 2 | frozen + max-autotune | frozen | frozen |
-| Encode, any batch | frozen | frozen | unfrozen |
-| Vision tower | frozen | frozen | frozen |
+| Graph | bf16 x86 | bf16 aarch64 | fp16 (both) | fp32 (both) |
+|---|---|---|---|---|
+| Decode, batch 1 | frozen + max-autotune | unfrozen | frozen | unfrozen |
+| Decode, batch >= 2 | frozen + max-autotune | frozen | frozen | frozen |
+| Encode, any batch | frozen | frozen | frozen | unfrozen |
+| Vision tower | frozen | frozen | frozen | frozen |
 
 Why (2026-11-13, Xeon 8581C `c4-standard-8` and Axion `c4a-standard-8`, frozen
 -> unfrozen; full tables in `TORCH_COMPILE_FREEZING.md` §6.3):
@@ -129,6 +129,14 @@ Why (2026-11-13, Xeon 8581C `c4-standard-8` and Axion `c4a-standard-8`, frozen
   on aarch64.
 - x86 bf16 stays frozen: unfrozen batch 1 is 13-37% slower (decode 11.7 -> 13.3
   ms/step, encode 73 -> 86 ms), and max-autotune only helps a frozen graph.
+- fp16 stays frozen on every graph on both arches (2026-12-03, `c4-standard-16`
+  Xeon 8581C and `c4a-standard-16` Axion): unfrozen batch-1 decode is 17-18x
+  slower on aarch64 (143.7 vs 8.39 ms/step on Florence-2-large; 149.6 vs 8.17
+  ms/step on bart-large-cnn) and ~2x slower on x86 (15.9 vs 7.86 ms/step);
+  unfrozen vision, encode, and batch-8 decode are slower too. `max-autotune`
+  on x86 fp16 decode was 4-24% slower than default frozen oneDNN (8.44 vs 7.86
+  ms batch 1, 20.60 vs 17.01 ms batch 8 on Florence-2-large; 20.08 vs 16.25 ms
+  batch 8 on bart-large-cnn), so `autotune` stays x86 bf16 only.
 - The tower stays frozen: one image (how the engine always runs it) is 16%
   slower unfrozen on x86 fp32.
 - Memory after warmup, bart-large-cnn fp32 on the dev laptop: about 5.5 GB with
@@ -225,8 +233,9 @@ PYTHONPATH=. $P tests/test_logits_processor.py
 PYTHONPATH=. $P tests/test_engine.py
 PYTHONPATH=. $P tests/test_benchmarks.py
 
-# real-checkpoint parity (fp32 exact; bf16 same length)
+# real-checkpoint parity (fp32 exact; bf16/fp16 same length)
 PYTHONPATH=. $P tests/verify_parity.py --dtype bfloat16
+PYTHONPATH=. $P tests/verify_parity.py --dtype float16
 TORCHINDUCTOR_COMPILE_THREADS=1 PYTHONPATH=. $P tests/verify_parity.py --dtype float32
 
 # examples

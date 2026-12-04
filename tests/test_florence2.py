@@ -184,6 +184,61 @@ def main():
         assert list(runner.mm_cache) == [hash_a] and calls == [1, 1, 1, 1], calls
         print("[OK] mm cache: dedup, cross-call hit, LRU eviction, hit stats")
 
+        # float16: eager feature/encoder closeness, compiled image warmup, greedy/beam parity.
+        hf_fp16 = hf.to(torch.float16).eval()
+        ours_fp16 = LLM(
+            tmpdir, max_num_seqs=8, dtype=torch.float16, compile=False
+        ).runner.model
+        with torch.no_grad():
+            feat_ref = hf_fp16.get_image_features(pixel_values.half()).pooler_output
+            feat_our = ours_fp16.get_image_features(pixel_values)
+            hidden_ref = hf_fp16.model(
+                input_ids=encoder, pixel_values=pixel_values.half()
+            ).encoder_last_hidden_state
+            hidden_our = ours_fp16.encode(encoder, pixel_values)
+        assert feat_our.dtype == torch.float16 and hidden_our.dtype == torch.float16
+        assert not feat_our.isnan().any() and not hidden_our.isnan().any()
+        feat_diff = (feat_ref - feat_our).abs().max().item()
+        hidden_diff = (hidden_ref - hidden_our).abs().max().item()
+        tol_fp16 = 1e-2
+        assert feat_diff <= tol_fp16, feat_diff
+        assert hidden_diff <= tol_fp16, hidden_diff
+        print(
+            f"[OK] float16 image features: maxdiff={feat_diff}, encoder hidden: maxdiff={hidden_diff}"
+        )
+
+        with open(preprocessor, "w") as f:
+            size = {"height": 32, "width": 32}
+            json.dump({"crop_size": size, "image_seq_length": num_image_tokens}, f)
+        engine_fp16 = LLM(tmpdir, max_num_seqs=8, dtype=torch.float16)
+        warm = graphs()
+        for requests in ([image_request], [image_request] * 3):
+            engine_fp16.generate(requests, SamplingParams(max_tokens=3), use_tqdm=False)
+        assert graphs() == warm, "float16 image request compiled a graph warmup missed"
+        print("[OK] float16 image warmup compiled every graph")
+
+        for beams in (1, 2, 4):
+            params = SamplingParams(max_tokens=6, num_beams=beams)
+            (out,) = engine_fp16.generate(
+                [Request(encoder_token_ids, pixel_values[0].half())],
+                params,
+                use_tqdm=False,
+            )
+            our_tokens = [
+                config.text_config.decoder_start_token_id
+            ] + out.completion_token_ids
+            with torch.no_grad():
+                ref = hf_fp16.generate(
+                    input_ids=encoder,
+                    pixel_values=pixel_values.half(),
+                    max_new_tokens=6,
+                    num_beams=beams,
+                    do_sample=False,
+                )
+            ref_tokens = ref[0].tolist()
+            assert our_tokens == ref_tokens, ("float16", beams, our_tokens, ref_tokens)
+            print(f"[OK] float16 beams={beams}: {our_tokens}")
+
 
 if __name__ == "__main__":
     main()

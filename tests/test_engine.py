@@ -452,6 +452,57 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             model("unknown_activation")
 
+    def test_supported_dtypes_and_float16_generation(self):
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            self.assertEqual(Config(self._tmpdir.name, dtype=dtype).dtype, dtype)
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            Config(self._tmpdir.name, dtype=torch.float64)
+
+        llm = self.engine(max_num_seqs=4, dtype=torch.float16)
+        layer = llm.runner.decoder_layers[0]
+        self.assertEqual(layer.self_attn.k_cache.dtype, torch.float16)
+        self.assertEqual(layer.encoder_attn.k_cache.dtype, torch.float16)
+        for num_beams in (1, 2):
+            params = SamplingParams(max_tokens=4, num_beams=num_beams, min_length=5)
+            (out,) = llm.generate([REQUEST], params, use_tqdm=False)
+            self.assertEqual(len(out.completion_token_ids), 4)
+            self.assert_clean(llm)
+        # Verify the freezing matrix across all 3 dtypes and both architectures
+        # (notably: float16 keeps batch-1 decode frozen on aarch64 too; bf16/fp32 skip it).
+        expected = {
+            (torch.float32, False, "tower", 1): True,
+            (torch.float32, False, "encode", 2): False,
+            (torch.float32, False, "decode", 1): False,
+            (torch.float32, False, "decode", 2): True,
+            (torch.float32, True, "decode", 1): False,
+            (torch.bfloat16, False, "encode", 2): True,
+            (torch.bfloat16, False, "decode", 1): True,
+            (torch.bfloat16, True, "decode", 1): False,
+            (torch.bfloat16, True, "decode", 2): True,
+            (torch.float16, False, "encode", 2): True,
+            (torch.float16, False, "decode", 1): True,
+            (torch.float16, True, "decode", 1): True,
+            (torch.float16, True, "decode", 2): True,
+        }
+        llm.runner.compiled = True
+        for (dtype, aarch64, graph, rows), want in expected.items():
+            llm.runner.dtype = dtype
+            with (
+                self.subTest(dtype=dtype, aarch64=aarch64, graph=graph, rows=rows),
+                patch("vflorence.engine.model_runner.AARCH64", aarch64),
+                llm.runner._inductor_ctx(graph, rows=rows),
+            ):
+                self.assertEqual(torch._inductor.config.freezing, want)
+
+        llm_bf16 = self.engine(max_num_seqs=4, dtype=torch.bfloat16)
+        (out,) = llm_bf16.generate(
+            [REQUEST],
+            SamplingParams(max_tokens=4, num_beams=2, min_length=5),
+            use_tqdm=False,
+        )
+        self.assertEqual(len(out.completion_token_ids), 4)
+        self.assert_clean(llm_bf16)
+
 
 if __name__ == "__main__":
     torch.set_num_threads(2)

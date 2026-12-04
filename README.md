@@ -14,7 +14,7 @@ A small CPU inference engine for **BART** and **Florence-2**. The code is easy t
 * **Fast offline CPU inference**: paged KV cache, continuous batching, greedy search and beam search.
 * **Small codebase**: PyTorch and the [vllm-cpu-attention](https://github.com/ducviet00/vllm-cpu-attention) kernels only.
 * **Two models, one engine**: BART for summaries, Florence-2 for vision-language tasks.
-* **FP32 and BF16**: `torch.compile` with frozen weights (oneDNN / ACL) and SIMD/AMX paged attention.
+* **FP32, BF16, and FP16**: `torch.compile` with frozen weights (oneDNN / ACL) and SIMD/AMX paged attention.
 
 ## Installation
 
@@ -52,7 +52,7 @@ export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
 ## Quick Start
 
 The `examples/` directory contains scripts that you can run. `LLM` has these parameters:
-`dtype` (`torch.float32` or `torch.bfloat16`), `max_num_seqs`, `compile` (default `True`; `LLM(...)` then compiles and warms up before it returns)
+`dtype` (`torch.float32`, `torch.bfloat16`, or `torch.float16`), `max_num_seqs`, `compile` (default `True`; `LLM(...)` then compiles and warms up before it returns)
 and `mm_cache_size`.
 
 ```python
@@ -144,7 +144,7 @@ Machines (GCP):
 * `c4a-standard-8` / `c4a-standard-16`: Arm Neoverse-V2, 8 / 16 physical cores.
 * `c4-standard-8` / `c4-standard-16`: Intel Xeon 8581C, **4 / 8** physical cores, AMX.
 
-Software: `torch 2.15.0+cpu`, `transformers 5.22.2`, `vllm-cpu-attn 0.1.0`, bf16.
+Software: `torch 2.15.0+cpu`, `transformers 5.22.2`, `vllm-cpu-attn 0.1.0`, bf16 and fp16.
 On the Xeon machines, the two backends use tcmalloc (`LD_PRELOAD`, see Installation).
 
 Do not compare wall times between Arm and x86 directly. For the same vCPU count, the Xeon
@@ -178,7 +178,7 @@ How to read the cells:
   include the per-image vision tower and the max-autotune decode graph. All other cells
   are older than these two changes.
 
-Florence-2-base, greedy:
+Florence-2-base, greedy (`bfloat16`):
 
 | engine | c4a-standard-8 | c4-standard-8 | c4a-standard-16 | c4-standard-16 |
 |---|---:|---:|---:|---:|
@@ -191,7 +191,7 @@ Florence-2-base, greedy:
 | vflorence<br>max num req 64 | 23.2 s (**3.40x**)<br>582 tok/s | 19.3 s (**5.63x**)<br>694 tok/s | 15.3 s (**3.30x**)<br>883 tok/s | 10.3 s (**6.02x**)<br>1291 tok/s |
 | HF<br>batch size 64 | 78.9 s<br>170 tok/s | 108.4 s<br>125 tok/s | 50.5 s<br>266 tok/s | 62.1 s<br>218 tok/s |
 
-Florence-2-base, beams=4:
+Florence-2-base, beams=4 (`bfloat16`):
 
 | engine | c4a-standard-8 | c4-standard-8 | c4a-standard-16 | c4-standard-16 |
 |---|---:|---:|---:|---:|
@@ -204,7 +204,7 @@ Florence-2-base, beams=4:
 | vflorence<br>max num req 64 | 32.5 s (**6.01x**)<br>419 tok/s | 29.2 s (**14.93x**)<br>471 tok/s | 21.5 s (**6.44x**)<br>629 tok/s | 16.4 s (**15.91x**)<br>835 tok/s |
 | HF<br>batch size 64 | 195.6 s<br>70 tok/s | 435.4 s<br>31 tok/s | 138.7 s<br>98 tok/s | 260.6 s<br>52 tok/s |
 
-Florence-2-large, greedy:
+Florence-2-large, greedy (`bfloat16`):
 
 | engine | c4a-standard-8 | c4-standard-8 | c4a-standard-16 | c4-standard-16 |
 |---|---:|---:|---:|---:|
@@ -217,7 +217,7 @@ Florence-2-large, greedy:
 | vflorence<br>max num req 64 | 69.5 s (**3.61x**)<br>191 tok/s | 48.5 s<br>271 tok/s | 38.1 s (**3.41x**)<br>349 tok/s | 22.3 s (**6.05x**)<br>584 tok/s |
 | HF<br>batch size 64 | 250.5 s<br>53 tok/s | OOM | 129.9 s<br>102 tok/s | 135.1 s<br>97 tok/s |
 
-Florence-2-large, beams=4:
+Florence-2-large, beams=4 (`bfloat16`):
 
 | engine | c4a-standard-8 | c4-standard-8 | c4a-standard-16 | c4-standard-16 |
 |---|---:|---:|---:|---:|
@@ -229,6 +229,62 @@ Florence-2-large, beams=4:
 | HF<br>batch size 32 | 558.9 s<br>23 tok/s | 1038.1 s<br>12 tok/s | 352.0 s<br>36 tok/s | 620.9 s<br>20 tok/s |
 | vflorence<br>max num req 64 | 85.6 s (**6.22x**)<br>150 tok/s | 73.1 s<br>173 tok/s | 50.6 s (**6.76x**)<br>254 tok/s | 34.6 s (**18.16x**)<br>371 tok/s |
 | HF<br>batch size 64 | 532.6 s<br>24 tok/s | OOM | 341.9 s<br>37 tok/s | 629.1 s<br>20 tok/s |
+
+#### `float16` (16-vCPU, 2026-12-03)
+
+On both `c4a-standard-16` (Neoverse-V2, no FP16 matrix unit) and `c4-standard-16`
+(Xeon 8581C, AVX-512 FP16 without AMX-FP16), vision and encoder stages are 3–6x slower
+in `float16` than `bfloat16` (for both `vflorence` and HF). `vflorence` still beats HF
+by 3.3–10.4x in `float16`.
+
+Florence-2-base, greedy (`float16`):
+
+| engine | c4a-standard-16 | c4-standard-16 |
+|---|---:|---:|
+| vflorence<br>max num req 8 | 53.2 s (**3.68x**)<br>248 tok/s | 31.7 s (**3.95x**)<br>428 tok/s |
+| HF<br>batch size 8 | 195.9 s<br>70 tok/s | 125.0 s<br>109 tok/s |
+| vflorence<br>max num req 16 | 50.4 s (**3.50x**)<br>270 tok/s | 28.7 s (**4.02x**)<br>474 tok/s |
+| HF<br>batch size 16 | 176.3 s<br>77 tok/s | 115.3 s<br>118 tok/s |
+| vflorence<br>max num req 32 | 48.1 s (**3.49x**)<br>284 tok/s | 26.8 s (**4.39x**)<br>505 tok/s |
+| HF<br>batch size 32 | 167.8 s<br>81 tok/s | 117.8 s<br>115 tok/s |
+| vflorence<br>max num req 64 | 46.3 s (**3.34x**)<br>294 tok/s | 28.5 s (**3.86x**)<br>475 tok/s |
+| HF<br>batch size 64 | 155.0 s<br>88 tok/s | 110.3 s<br>123 tok/s |
+
+Florence-2-base, beams=4 (`float16`):
+
+| engine | c4a-standard-16 | c4-standard-16 |
+|---|---:|---:|
+| vflorence<br>max num req 8 | 64.2 s (**4.87x**)<br>210 tok/s | 44.9 s (**6.81x**)<br>296 tok/s |
+| HF<br>batch size 8 | 312.4 s<br>43 tok/s | 305.9 s<br>44 tok/s |
+| vflorence<br>max num req 16 | 60.0 s (**5.00x**)<br>225 tok/s | 40.5 s (**7.98x**)<br>329 tok/s |
+| HF<br>batch size 16 | 300.0 s<br>45 tok/s | 323.6 s<br>41 tok/s |
+| vflorence<br>max num req 32 | 56.8 s (**5.56x**)<br>238 tok/s | 38.5 s (**10.44x**)<br>346 tok/s |
+| HF<br>batch size 32 | 315.9 s<br>43 tok/s | 402.5 s<br>33 tok/s |
+| vflorence<br>max num req 64 | 55.2 s (**5.48x**)<br>245 tok/s | 36.9 s (**10.14x**)<br>361 tok/s |
+| HF<br>batch size 64 | 302.4 s<br>44 tok/s | 374.3 s<br>36 tok/s |
+
+Florence-2-large, greedy (`float16` vs same-VM `bfloat16`):
+
+| engine / dtype | c4a-standard-16 | c4-standard-16 |
+|---|---:|---:|
+| vflorence `fp16`<br>max num req 8 | 122.7 s (**3.99x**)<br>109 tok/s | 92.0 s (**3.92x**)<br>144 tok/s |
+| HF `fp16`<br>batch size 8 | 490.0 s<br>27 tok/s | 360.9 s<br>37 tok/s |
+| vflorence `fp16`<br>max num req 16 | 116.6 s (**3.89x**)<br>112 tok/s | 82.3 s (**4.20x**)<br>160 tok/s |
+| HF `fp16`<br>batch size 16 | 453.7 s<br>29 tok/s | 345.8 s<br>38 tok/s |
+| vflorence `fp16`<br>max num req 32 | 113.1 s (**3.87x**)<br>116 tok/s | 79.8 s (**4.48x**)<br>166 tok/s |
+| HF `fp16`<br>batch size 32 | 437.7 s<br>30 tok/s | 357.2 s<br>37 tok/s |
+| vflorence `fp16`<br>max num req 64 | 109.8 s<br>119 tok/s | 80.3 s (**4.32x**)<br>165 tok/s |
+| HF `fp16`<br>batch size 64 | —* | 346.6 s<br>38 tok/s |
+| vflorence `bf16` (same VM)<br>max num req 8 / 16 / 32 / 64 | 46.8 / 40.0 / 36.1 / 35.4 s<br>283 / 332 / 367 / 376 tok/s | 36.6 / 31.7 / 28.7 / 27.2 s<br>362 / 419 / 462 / 488 tok/s |
+
+\* On `c4a-standard-16`, HF `Florence-2-large fp16` at `batch=64` hits an ACL `Fallback<half, half, half>` cliff inside batched `Florence2VisionWindowAttention` (~2984 s on Repeat 1, ~27x slower than `vflorence`).
+
+Florence-2-large, beams=4 (`vflorence`, `float16` vs same-VM `bfloat16`):
+
+| engine / dtype | c4a-standard-16 | c4-standard-16 |
+|---|---:|---:|
+| vflorence `fp16`<br>max num req 8 / 16 / 32 / 64 | 139.5 / 132.5 / 127.1 / 126.6 s<br>91 / 96 / 100 / 100 tok/s | 129.7 / 128.0 / 117.8 / 115.7 s<br>101 / 102 / 111 / 113 tok/s |
+| vflorence `bf16` (same VM)<br>max num req 8 / 16 / 32 / 64 | 63.6 / 55.3 / 50.6 / 48.7 s<br>202 / 232 / 253 / 264 tok/s | 50.5 / 45.2 / 43.0 / 41.9 s<br>249 / 279 / 296 / 301 tok/s |
 
 ### Per stage
 
@@ -242,6 +298,8 @@ Script: `benchmarks/stage_latency.py`.
 * Each number is the median of 3 timed runs after 1 warmup.
 * Each cell shows vflorence / HF (speedup).
 
+`bfloat16`:
+
 | stage | c4a-standard-8 | c4-standard-8 | c4a-standard-16 | c4-standard-16 |
 |---|---:|---:|---:|---:|
 | Florence-2 vision | 2240 / 2412 ms (1.08x) | 1505 / 2582 ms (1.72x) | 1166 / 1176 ms (1.01x) | 703 / 1348 ms (1.92x) |
@@ -251,6 +309,26 @@ Script: `benchmarks/stage_latency.py`.
 | BART encode | 731 / 745 ms (1.02x) | 379 / 422 ms (1.11x) | 375 / 376 ms (1.00x) | 192 / 217 ms (1.13x) |
 | BART decode step, greedy | 13.4 / 25.2 ms (1.88x) | 18.9 / 28.5 ms (1.50x) | 11.4 / 20.9 ms (1.83x) | 9.88 / 16.18 ms (1.64x) |
 | BART decode step, beams=4 | 28.0 / 54.6 ms (1.95x) | 31.4 / 91.0 ms (2.90x) | 19.6 / 45.0 ms (2.30x) | 17.5 / 58.5 ms (3.34x) |
+
+`float16` (plus Florence-2-large `bfloat16` on the same 16-vCPU VMs):
+
+| stage | c4a-standard-16 | c4-standard-16 |
+|---|---:|---:|
+| Florence-2-base vision (`fp16`) | 5126 / 5915 ms (1.15x) | 2639 / 3138 ms (1.19x) |
+| Florence-2-base encode (`fp16`) | 883 / 1247 ms (1.41x) | 382 / 383 ms (1.00x) |
+| Florence-2-base decode step, greedy (`fp16`) | 5.63 / 13.02 ms (2.31x) | 7.19 / 13.39 ms (1.86x) |
+| Florence-2-base decode step, beams=4 (`fp16`) | 11.49 / 29.95 ms (2.61x) | 16.11 / 37.30 ms (2.32x) |
+| Florence-2-large vision (`fp16`) | 12469 / 16056 ms (1.29x) | 8886 / 10675 ms (1.20x) |
+| Florence-2-large encode (`fp16`) | 2499 / 3782 ms (1.51x) | 1158 / 1294 ms (1.12x) |
+| Florence-2-large decode step, greedy (`fp16`) | 10.54 / 27.97 ms (2.65x) | 17.03 / 24.97 ms (1.47x) |
+| Florence-2-large decode step, beams=4 (`fp16`) | 22.30 / 67.92 ms (3.05x) | 33.20 / 87.65 ms (2.64x) |
+| Florence-2-large vision (`bf16`) | 4011 / 3979 ms (0.99x) | 2098 / 3384 ms (1.61x) |
+| Florence-2-large encode (`bf16`) | 474 / 446 ms (0.94x) | 256 / 280 ms (1.09x) |
+| Florence-2-large decode step, greedy (`bf16`) | 11.72 / 20.86 ms (1.78x) | 9.56 / 18.33 ms (1.92x) |
+| Florence-2-large decode step, beams=4 (`bf16`) | 21.95 / 47.47 ms (2.16x) | 17.95 / 66.54 ms (3.71x) |
+| BART-large-cnn encode (`fp16`) | 1996 / 2980 ms (1.49x) | 970 / 1008 ms (1.04x) |
+| BART-large-cnn decode step, greedy (`fp16`) | 11.22 / 28.62 ms (2.55x) | 16.39 / 23.31 ms (1.42x) |
+| BART-large-cnn decode step, beams=4 (`fp16`) | 21.18 / 66.02 ms (3.12x) | 30.92 / 80.21 ms (2.59x) |
 
 ## Tests & Benchmarks
 

@@ -160,12 +160,13 @@ class BenchmarkTests(unittest.TestCase):
     def test_parity_failures_raise(self):
         with self.assertRaises(AssertionError):
             verify_parity._check_tokens([1, 2], [1, 3], torch.float32)
-        with self.assertRaises(AssertionError):
-            verify_parity._check_tokens([1, 2], [1], torch.bfloat16)
-        self.assertIn(
-            "BF16 token differences",
-            verify_parity._check_tokens([1, 2], [1, 3], torch.bfloat16),
-        )
+        for dtype, label in ((torch.bfloat16, "BF16"), (torch.float16, "FP16")):
+            with self.assertRaises(AssertionError):
+                verify_parity._check_tokens([1, 2], [1], dtype)
+            self.assertIn(
+                f"{label} token differences",
+                verify_parity._check_tokens([1, 2], [1, 3], dtype),
+            )
 
 
 if __name__ == "__main__":

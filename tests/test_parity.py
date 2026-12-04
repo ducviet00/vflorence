@@ -119,6 +119,55 @@ def main():
             assert ours == ref_tokens, (beams, early_stopping, ours, ref_tokens)
             print(f"[OK] beams={beams} early_stopping={early_stopping}: {ours!r}")
 
+    # float16: warmup covers all graphs, greedy/beam parity vs HF fp16, batch-vs-single.
+    with torch.no_grad():
+        hf.final_logits_bias[0, config.eos_token_id] -= 0.2
+    with TemporaryDirectory() as tmpdir:
+        hf.save_pretrained(tmpdir)
+        llm_fp16 = LLM(tmpdir, max_num_seqs=8, dtype=torch.float16)
+    warm_fp16 = graphs()
+    llm_fp16.generate(text_req, SamplingParams(max_tokens=4), use_tqdm=False)
+    llm_fp16.generate(
+        batch_reqs, SamplingParams(max_tokens=4, num_beams=2), use_tqdm=False
+    )
+    llm_fp16.generate([text_req] * 3, SamplingParams(max_tokens=4), use_tqdm=False)
+    llm_fp16.add_request(text_req, SamplingParams(max_tokens=2))
+    while not llm_fp16.is_finished():
+        llm_fp16.step()
+    assert graphs() == warm_fp16, "float16 generate compiled a graph the warmup missed"
+    print("[OK] float16 warmup compiled all graphs")
+
+    hf_fp16 = hf.to(torch.float16).eval()
+    for beams in (1, 2, 4):
+        params = SamplingParams(max_tokens=12, num_beams=beams)
+        ours = llm_fp16.generate(text_req, sampling_params=params)[
+            0
+        ].completion_token_ids
+        with torch.no_grad():
+            ref = hf_fp16.generate(
+                **inputs,
+                max_new_tokens=12,
+                num_beams=beams,
+                do_sample=False,
+            )
+        ref_tokens = ref[0].tolist()[1:]
+        assert ours == ref_tokens, ("float16", beams, ours, ref_tokens)
+        print(f"[OK] float16 beams={beams}: {ours!r}")
+
+    for beams in (1, 2, 4):
+        params = SamplingParams(max_tokens=12, num_beams=beams, min_length=13)
+        batched = [
+            o.completion_token_ids
+            for o in llm_fp16.generate(batch_reqs, sampling_params=params)
+        ]
+        single = [
+            llm_fp16.generate(req, sampling_params=params)[0].completion_token_ids
+            for req in batch_reqs
+        ]
+        for i, (b, s) in enumerate(zip(batched, single)):
+            assert b == s, ("float16", beams, i, b, s)
+            print(f"[OK] float16 batch-vs-single beams={beams} seq={i}: {b!r}")
+
 
 if __name__ == "__main__":
     main()

@@ -115,7 +115,7 @@ class ModelRunner:
         )
         # x86 bf16 decode: autotune each GEMM between oneDNN and Inductor's C++ template
         # (12-24% faster per step on a Xeon 8581C, ~2x the compile time). Measured no
-        # gain for the encoder, the vision tower, fp32 on x86, or bf16 on aarch64.
+        # gain for the encoder, the vision tower, fp32/fp16 on x86, or aarch64.
         autotune = self.dtype == torch.bfloat16 and not AARCH64
         # One dynamic graph covers every batch size / encoder length.
         self.decode_fn = torch.compile(
@@ -437,6 +437,6 @@ class ModelRunner:
         freeze = {
             "tower": True,
             "encode": not fp32,
-            "decode": rows > 1 or not (AARCH64 or fp32),
+            "decode": rows > 1 or self.dtype == torch.float16 or not (AARCH64 or fp32),
         }[graph]
         return torch._inductor.config.patch(freezing=freeze)

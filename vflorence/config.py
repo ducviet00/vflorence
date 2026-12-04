@@ -44,8 +44,10 @@ class Config:
             raise ValueError("max_num_seqs must be positive")
         if self.mm_cache_size < 0:
             raise ValueError("mm_cache_size must be >= 0")
-        if self.dtype not in (torch.float32, torch.bfloat16):
-            raise ValueError("dtype must be torch.float32 or torch.bfloat16")
+        if self.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            raise ValueError(
+                "dtype must be torch.float32, torch.bfloat16, or torch.float16"
+            )
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.text_config = self.hf_config.get_text_config()
         try:

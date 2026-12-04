@@ -174,7 +174,9 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=128, help="decode steps timed")
     ap.add_argument("--prompt", default="<DETAILED_CAPTION>", help="Florence-2 prompt")
     ap.add_argument("--enc-len", type=int, default=512, help="BART encoder tokens")
-    ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
+    ap.add_argument(
+        "--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"]
+    )
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument(

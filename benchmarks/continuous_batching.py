@@ -184,7 +184,9 @@ def main():
     )
     ap.add_argument("--beamsearch", type=int, default=1, help="1 = greedy")
     ap.add_argument("--max-tokens", type=int, default=512)
-    ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
+    ap.add_argument(
+        "--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"]
+    )
     ap.add_argument(
         "--mm-cache-size", type=int, default=256, help="fast only; 0 disables"
     )

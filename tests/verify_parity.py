@@ -1,4 +1,4 @@
-"""Token-by-token parity vs HuggingFace on the real checkpoints (bf16 + fp32).
+"""Token-by-token parity vs HuggingFace on the real checkpoints (bf16 + fp16 + fp32).
 
 For a fair speed comparison both engines must do the same work: same input,
 same dtype, same number of output tokens.  This script checks the strongest
@@ -24,6 +24,7 @@ os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 import torch
+
 from vflorence import LLM, Request, SamplingParams
 
 BART = "facebook/bart-large-cnn"
@@ -64,7 +65,8 @@ def _check_tokens(a, b, dtype):
     message = f"len {len(a)} vs {len(b)}, first diff at {first}"
     assert len(a) == len(b), message
     assert dtype != torch.float32, message
-    return f"BF16 token differences ({message})"
+    label = {torch.bfloat16: "BF16", torch.float16: "FP16"}.get(dtype, str(dtype))
+    return f"{label} token differences ({message})"
 
 
 def bart(dtype, beams, max_tokens):
@@ -164,7 +166,9 @@ def florence(dtype, beams, max_tokens):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dtype", default="bfloat16", choices=["float32", "bfloat16"])
+    ap.add_argument(
+        "--dtype", default="bfloat16", choices=["float32", "bfloat16", "float16"]
+    )
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--kind", default=None, help=argparse.SUPPRESS)  # internal
     ap.add_argument("--beams", type=int, default=0, help=argparse.SUPPRESS)  # internal
