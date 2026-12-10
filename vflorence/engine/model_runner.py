@@ -1,13 +1,15 @@
 import logging
 import math
+import os
 import time
 from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import torch
 import vllm_cpu_attn
 
-from ..config import AARCH64, Config
+from ..config import AARCH64, Config, should_freeze
 from ..layers import attention
 from ..layers.logits_processor import LogitsProcessor
 from ..sampling_params import SamplingParams
@@ -24,24 +26,54 @@ class ModelRunner:
 
     def __init__(self, config: Config):
         self.config = config
-        self.model = load_hf_weights(config)
         self.block_size = config.block_size
         self.dtype = config.dtype
-        self.decoder_layers = list(self.model.decoder_layers)
-        self.num_heads = self.decoder_layers[0].self_attn.num_heads
-        self.head_dim = self.decoder_layers[0].self_attn.head_dim
+        self.aoti = None
+
+        if config.aoti_path is not None:
+            from .aoti import load_aoti
+
+            self.aoti = load_aoti(config, config.aoti_path)
+            meta = self.aoti.meta
+            self.model = None
+            self.num_heads = meta["num_heads"]
+            self.head_dim = meta["head_dim"]
+            self.vocab_size = meta["vocab_size"]
+            attn = lambda: SimpleNamespace(
+                num_heads=self.num_heads,
+                head_dim=self.head_dim,
+                k_cache=None,
+                v_cache=None,
+            )
+            self.decoder_layers = [
+                SimpleNamespace(self_attn=attn(), encoder_attn=attn())
+                for _ in range(meta["num_decoder_layers"])
+            ]
+            self.compiled = False
+            self.decode_fn, self.encode_fn, self.image_fn = (
+                self.aoti.decode,
+                self.aoti.encode,
+                self.aoti.vision,
+            )
+        else:
+            self.model = load_hf_weights(config)
+            self.decoder_layers = list(self.model.decoder_layers)
+            self.num_heads = self.decoder_layers[0].self_attn.num_heads
+            self.head_dim = self.decoder_layers[0].self_attn.head_dim
+            self.vocab_size = self.model.lm_head.out_features
+            # Eager by default; _compile swaps in compiled versions.
+            self.compiled = config.compile
+            self.decode_fn = self.model
+            self.encode_fn = self.model.encode
+            self.image_fn = getattr(self.model, "get_image_features", None)
+
         if self.head_dim not in attention.HEAD_DIMS:
             raise ValueError(
                 f"vllm-cpu-attn does not support head_dim={self.head_dim}; "
                 f"must be one of {sorted(attention.HEAD_DIMS)}"
             )
         self.isa = vllm_cpu_attn.get_isa(self.dtype, self.block_size, self.head_dim)
-        # Eager by default; _compile swaps in compiled versions.
-        self.compiled = config.compile
-        self.decode_fn = self.model
-        self.encode_fn = self.model.encode
-        self.image_fn = getattr(self.model, "get_image_features", None)
-        if config.compile:
+        if self.compiled:
             self._compile()
         # Multimodal encoder cache: LRU of mm_hash -> image embeddings, kept across calls.
         self.mm_cache = OrderedDict()
@@ -56,7 +88,7 @@ class ModelRunner:
         self._logits_processor: LogitsProcessor | None = None
         self._sampling_params: SamplingParams | None = None
         self.allocate_kv_cache()
-        if config.compile:
+        if self.compiled:
             self._warmup()
 
     def allocate_kv_cache(self) -> None:
@@ -76,8 +108,18 @@ class ModelRunner:
             layer.encoder_attn.k_cache = torch.zeros(cross, dtype=self.dtype)
             layer.encoder_attn.v_cache = torch.zeros(cross, dtype=self.dtype)
 
-        weight_bytes = sum(
-            t.nbytes for t in (*self.model.parameters(), *self.model.buffers())
+        self._self_kv_caches = [
+            cache
+            for layer in self.decoder_layers
+            for cache in (layer.self_attn.k_cache, layer.self_attn.v_cache)
+        ]
+
+        weight_bytes = (
+            0
+            if self.model is None
+            else sum(
+                t.nbytes for t in (*self.model.parameters(), *self.model.buffers())
+            )
         )
         self_kv, cross_kv = (
             sum(attn.k_cache.nbytes + attn.v_cache.nbytes for attn in attns)
@@ -87,11 +129,16 @@ class ModelRunner:
             )
         )
         mb = 1024**2
+        weight_desc = (
+            "weights in AOTI .pt2"
+            if self.aoti is not None
+            else f"weights {weight_bytes / mb:.1f} MB"
+        )
         logger.info(
-            "Allocated %.1f MB: weights %.1f MB, self KV %.1f MB (%d blocks), "
+            "Allocated %.1f MB: %s, self KV %.1f MB (%d blocks), "
             "cross KV %.1f MB (%d blocks), %d tokens per block",
             (weight_bytes + self_kv + cross_kv) / mb,
-            weight_bytes / mb,
+            weight_desc,
             self_kv / mb,
             self.config.num_blocks,
             cross_kv / mb,
@@ -109,10 +156,11 @@ class ModelRunner:
         torch._dynamo.config.recompile_limit = max(
             torch._dynamo.config.recompile_limit, 8 * _COMPILED_RUNNERS
         )
-        # Parallel C++ compile workers use GBs of RAM on small machines.
-        torch._inductor.config.compile_threads = min(
-            4, torch._inductor.config.compile_threads
-        )
+        # Parallel C++ compile workers use GBs of RAM on small machines unless explicitly overridden.
+        if "TORCHINDUCTOR_COMPILE_THREADS" not in os.environ:
+            torch._inductor.config.compile_threads = min(
+                4, torch._inductor.config.compile_threads
+            )
         # x86 bf16 decode: autotune each GEMM between oneDNN and Inductor's C++ template
         # (12-24% faster per step on a Xeon 8581C, ~2x the compile time). Measured no
         # gain for the encoder, the vision tower, fp32/fp16 on x86, or aarch64.
@@ -193,6 +241,8 @@ class ModelRunner:
         # One image per call: the tower graph is static, so every batch size would be
         # its own ~20 s compile (and batching measured slower per image).
         for key, px in misses.items():
+            if self.aoti is not None:
+                px = px.to(dtype=self.dtype).contiguous()
             with self._inductor_ctx():
                 embeds[key] = self.image_fn(px.unsqueeze(0))[0]
         # Store everything and evict the least recently used entries beyond the cache size.
@@ -223,12 +273,17 @@ class ModelRunner:
                 [seq.encoder_token_ids for seq in group], dtype=torch.long
             )
             # Encoder forward: the hidden states are what every decoder layer cross-attends to.
+            # In AOTI mode, encode_fn fuses all decoder layers' cross-attn kv_proj GEMMs.
             with self._inductor_ctx("encode"):
                 if group[0].pixel_values is None:
-                    hidden = self.encode_fn(input_ids)
+                    enc_out = self.encode_fn(input_ids)
                 else:
                     image_embeds = torch.stack([embeds[seq.mm_hash] for seq in group])
-                    hidden = self.encode_fn(input_ids, image_embeds=image_embeds)
+                    enc_out = (
+                        self.encode_fn(input_ids, image_embeds)
+                        if self.aoti is not None
+                        else self.encode_fn(input_ids, image_embeds=image_embeds)
+                    )
             # Each request owns ceil(enc_len / block_size) pages; slots are its tokens' places.
             enc_len, block_size = input_ids.shape[1], self.block_size
             pages = torch.tensor(
@@ -245,10 +300,15 @@ class ModelRunner:
                 self._cross_pages[seq.request_id] = (seq_pages, enc_len)
             # Cross-attn K/V depend only on the encoder output, so compute them once here
             # and every decode step just reads the pages.
-            for layer in self.decoder_layers:
+            for layer_idx, layer in enumerate(self.decoder_layers):
                 attn = layer.encoder_attn
                 shape = (len(group) * enc_len, attn.num_heads, attn.head_dim)
-                key, value = attn.kv_proj(hidden).chunk(2, dim=-1)
+                kv = (
+                    enc_out[layer_idx]
+                    if self.aoti is not None
+                    else attn.kv_proj(enc_out)
+                )
+                key, value = kv.chunk(2, dim=-1)
                 vllm_cpu_attn.reshape_and_cache(
                     key.reshape(shape).contiguous(),
                     value.reshape(shape).contiguous(),
@@ -345,7 +405,7 @@ class ModelRunner:
             # Lengths count the single decoder start token, as transformers does.
             self._logits_processor = LogitsProcessor(
                 sampling_params,
-                vocab_size=self.model.lm_head.out_features,
+                vocab_size=self.vocab_size,
                 max_length=1 + sampling_params.max_tokens,
                 begin_index=1 + int(sampling_params.forced_bos_token_id is not None),
             )
@@ -423,7 +483,11 @@ class ModelRunner:
         try:
             input_ids, positions = self._prepare(seqs, copies)
             with self._inductor_ctx("decode", len(seqs)):
-                logits = self.decode_fn(input_ids, positions)
+                logits = (
+                    self.decode_fn(input_ids, positions, self._self_kv_caches)
+                    if self.aoti is not None
+                    else self.decode_fn(input_ids, positions)
+                )
         finally:
             set_context()
         return self._sample(seqs, logits)
@@ -433,10 +497,6 @@ class ModelRunner:
         explains which graphs skip it. It only applies when compiled."""
         if not self.compiled:
             return nullcontext()
-        fp32 = self.dtype == torch.float32
-        freeze = {
-            "tower": True,
-            "encode": not fp32,
-            "decode": rows > 1 or self.dtype == torch.float16 or not (AARCH64 or fp32),
-        }[graph]
-        return torch._inductor.config.patch(freezing=freeze)
+        return torch._inductor.config.patch(
+            freezing=should_freeze(self.dtype, graph, rows=rows, aarch64=AARCH64)
+        )

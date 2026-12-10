@@ -137,9 +137,47 @@ class LLMEngine:
 
     def _validate(self, request: Request, sampling_params: SamplingParams) -> None:
         """Reject a request that would crash or run out of KV cache mid-step."""
-        if request.pixel_values is not None and self.runner.image_fn is None:
+        px = request.pixel_values
+        if px is not None and self.runner.image_fn is None:
             raise ValueError(
                 "pixel_values are only supported for Florence-2 checkpoints"
+            )
+        aoti = self.runner.aoti
+        expected_shape = (
+            None if self.config.image_size is None else (3, *self.config.image_size)
+        )
+        if aoti is not None:
+            if px is None:
+                if self.runner.image_fn is not None:
+                    raise ValueError("AOTI Florence-2 package requires image inputs")
+            elif tuple(px.shape) != expected_shape:
+                raise ValueError(
+                    f"AOTI vision runner expects pixel_values shape {expected_shape}, "
+                    f"got {tuple(px.shape)}"
+                )
+        if (
+            px is not None
+            and expected_shape is not None
+            and tuple(px.shape) == expected_shape
+        ):
+            expected_img = (
+                aoti.meta.get("image_seq_length")
+                if aoti is not None
+                else self.config.image_seq_length
+            )
+            if expected_img is not None:
+                img_tok = self.config.hf_config.image_token_id
+                actual = request.input_ids.count(img_tok)
+                if actual != expected_img:
+                    raise ValueError(
+                        f"encoder prompt has {actual} image_token_id ({img_tok}) "
+                        f"placeholders; expected {expected_img}"
+                    )
+        min_enc = aoti.meta.get("min_encoder_len", 1) if aoti is not None else 1
+        if len(request.input_ids) < min_enc:
+            raise ValueError(
+                f"encoder prompt has {len(request.input_ids)} tokens; "
+                f"requires at least {min_enc}"
             )
 
         active = self.scheduler.waiting or self.scheduler.running

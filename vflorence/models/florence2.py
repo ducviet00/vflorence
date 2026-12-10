@@ -365,9 +365,16 @@ class Florence2ForConditionalGeneration(nn.Module):
         """Run the vision tower and multimodal projector to produce visual token embeddings."""
         return self.model.multi_modal_projector(self.model.vision_tower(pixel_values))
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        kv_caches: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Run one decoder step and return logits [B, vocab] (the compiled decode graph)."""
-        return self.lm_head(self.model.language_model.decoder(input_ids, positions))
+        return self.lm_head(
+            self.model.language_model.decoder(input_ids, positions, kv_caches)
+        )
 
     @torch.no_grad()
     def encode(

@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import platform
 from dataclasses import dataclass, field
 
@@ -10,6 +11,18 @@ from transformers.utils import cached_file
 from .sampling_params import SamplingParams
 
 AARCH64 = platform.machine().lower() in ("arm64", "aarch64")
+
+
+def should_freeze(
+    dtype: torch.dtype, graph: str, rows: int = 2, aarch64: bool = AARCH64
+) -> bool:
+    """Return whether Inductor weight-freezing should be enabled for a graph (AGENTS.md §4)."""
+    fp32 = dtype == torch.float32
+    return {
+        "tower": True,
+        "encode": not fp32,
+        "decode": rows > 1 or dtype == torch.float16 or not (aarch64 or fp32),
+    }[graph]
 
 
 @dataclass
@@ -29,6 +42,7 @@ class Config:
     # else max_position_embeddings; rounded up to whole blocks.
     max_encoder_len: int | None = None
     num_blocks: int | None = None  # None: max_num_seqs sequences of max_decoder_len
+    aoti_path: str | os.PathLike[str] | None = None  # precompiled AOTInductor .pt2 path
     block_size: int = field(init=False)
     num_cross_blocks: int = field(init=False)
     # From preprocessor_config.json; None for text-only checkpoints.
@@ -91,6 +105,14 @@ class Config:
         )
         if self.num_blocks <= 0:
             raise ValueError("num_blocks must be positive")
+        if self.aoti_path is not None:
+            self.aoti_path = os.fspath(self.aoti_path)
+            if not os.path.isfile(self.aoti_path) or not self.aoti_path.endswith(
+                ".pt2"
+            ):
+                raise ValueError(
+                    f"aoti_path must be an existing .pt2 file: {self.aoti_path}"
+                )
 
 
 # Text tokens allowed next to the image in the default max_encoder_len.

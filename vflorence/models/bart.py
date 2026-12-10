@@ -103,14 +103,26 @@ class BartDecoderSelfAttention(_BartAttentionBase):
         self.k_cache = torch.empty([])
         self.v_cache = torch.empty([])
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        k_cache: torch.Tensor | None = None,
+        v_cache: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Project QKV, update paged KV cache, and run causal self-attention."""
         num_tokens = hidden_states.shape[0]
         shape = (num_tokens, self.num_heads, self.head_dim)
         q, k, v = (
             t.reshape(shape) for t in self.qkv_proj(hidden_states).chunk(3, dim=-1)
         )
-        out = decoder_self_attention(q, k, v, self.k_cache, self.v_cache, self.scaling)
+        out = decoder_self_attention(
+            q,
+            k,
+            v,
+            self.k_cache if k_cache is None else k_cache,
+            self.v_cache if v_cache is None else v_cache,
+            self.scaling,
+        )
         return self.out_proj(out.reshape(num_tokens, self.embed_dim))
 
 
@@ -189,10 +201,15 @@ class BartDecoderLayer(nn.Module):
         self.fc2 = nn.Linear(config.decoder_ffn_dim, self.embed_dim)
         self.final_layer_norm = nn.LayerNorm(self.embed_dim)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        k_cache: torch.Tensor | None = None,
+        v_cache: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Run one BART decoder layer (self-attention + cross-attention + FFN)."""
         hidden_states = self.self_attn_layer_norm(
-            hidden_states + self.self_attn(hidden_states)
+            hidden_states + self.self_attn(hidden_states, k_cache, v_cache)
         )
         hidden_states = self.encoder_attn_layer_norm(
             hidden_states + self.encoder_attn(hidden_states)
@@ -257,13 +274,19 @@ class BartDecoder(nn.Module):
         )
         self.layernorm_embedding = nn.LayerNorm(config.d_model)
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        kv_caches: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Run the paged decoder stack on flattened step input_ids and positions."""
         hidden_states = self.layernorm_embedding(
             self.embed_tokens(input_ids) + self.embed_positions(positions)
         )
-        for layer in self.layers:
-            hidden_states = layer(hidden_states)
+        for i, layer in enumerate(self.layers):
+            kv = () if kv_caches is None else (kv_caches[2 * i], kv_caches[2 * i + 1])
+            hidden_states = layer(hidden_states, *kv)
         return hidden_states
 
 
@@ -308,10 +331,15 @@ class BartForConditionalGeneration(nn.Module):
         )
         return self.model.encoder(encoder_token_ids, positions)
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        kv_caches: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Run one decoder step and return logits [B, vocab] (the compiled decode graph)."""
         return (
-            self.lm_head(self.model.decoder(input_ids, positions))
+            self.lm_head(self.model.decoder(input_ids, positions, kv_caches))
             + self.final_logits_bias
         )
 
