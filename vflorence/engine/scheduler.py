@@ -67,9 +67,9 @@ class Scheduler:
             seq.num_cached_tokens += 1
         if seqs and seqs[0].sampling_params.num_beams > 1:
             return self._postprocess_beam(seqs, sample_out)
-        return self._postprocess_greedy(seqs, sample_out)
+        return self._postprocess_single(seqs, sample_out)
 
-    def _postprocess_greedy(
+    def _postprocess_single(
         self, seqs: list[Sequence], token_ids: list[int]
     ) -> list[tuple[int, RequestOut]]:
         outputs = []
@@ -91,16 +91,25 @@ class Scheduler:
             finished_beams = self._finished_beams[request_id]
             running_beams = []
 
-            # Split top-K continuations into finished (only if rank < num_beams) and running beams.
+            # Split top-K / sampled continuations into finished (rank < num_beams in draw
+            # or score order, matching HF top_num_beam_mask) and live beams (top num_beams
+            # non-finished by cum_logprob, matching HF _get_running_beams_for_next_iteration).
             for rank, (parent, token_id, cum_logprob) in enumerate(candidates):
-                if rank >= num_beams and len(running_beams) >= num_beams:
+                if (
+                    not sampling_params.do_sample
+                    and rank >= num_beams
+                    and len(running_beams) >= num_beams
+                ):
                     break  # nothing past here can be kept
                 child = parent.fork(token_id, cum_logprob)
                 if child.is_finished:
                     if rank < num_beams:
                         finished_beams.append(child)
-                elif len(running_beams) < num_beams:
+                else:
                     running_beams.append((parent, child))
+            if sampling_params.do_sample:
+                running_beams.sort(key=lambda item: item[1].cum_logprob, reverse=True)
+            del running_beams[num_beams:]
 
             # Keep top num_beams finished beams ranked by length-penalized score.
             finished_beams.sort(key=lambda seq: seq.score, reverse=True)

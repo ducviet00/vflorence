@@ -129,6 +129,59 @@ def main():
             assert our_tokens == ref_tokens, (beams, our_tokens, ref_tokens)
             print(f"[OK] beams={beams}: {our_tokens}")
 
+        # Sample decoding (do_sample=True) on Florence-2: greedy-limit parity + beam sampling.
+        sample_engine = LLM(tmpdir, max_num_seqs=8)
+        with torch.no_grad():
+            greedy_ref = hf.generate(
+                input_ids=encoder,
+                pixel_values=pixel_values,
+                max_new_tokens=6,
+                num_beams=1,
+                do_sample=False,
+            )[0].tolist()[1:]
+        got_greedy = sample_engine.generate(
+            [Request(encoder_token_ids, pixel_values[0])],
+            SamplingParams(
+                max_tokens=6, num_beams=1, do_sample=True, top_k=1, top_p=1.0
+            ),
+            use_tqdm=False,
+        )[0].completion_token_ids
+        assert got_greedy == greedy_ref, (got_greedy, greedy_ref)
+
+        for beams in (1, 3):
+            sp = SamplingParams(
+                max_tokens=6,
+                num_beams=beams,
+                do_sample=True,
+                temperature=0.8,
+                top_k=20,
+                top_p=0.9,
+                min_p=0.05,
+            )
+            torch.manual_seed(11)
+            out_a = sample_engine.generate(
+                [Request(encoder_token_ids, pixel_values[0])], sp, use_tqdm=False
+            )[0].completion_token_ids
+            torch.manual_seed(11)
+            out_b = sample_engine.generate(
+                [Request(encoder_token_ids, pixel_values[0])], sp, use_tqdm=False
+            )[0].completion_token_ids
+            assert out_a == out_b and len(out_a) > 0, (beams, out_a, out_b)
+            seen = {tuple(out_a)}
+            for seed in range(1, 8):
+                torch.manual_seed(seed)
+                seen.add(
+                    tuple(
+                        sample_engine.generate(
+                            [Request(encoder_token_ids, pixel_values[0])],
+                            sp,
+                            use_tqdm=False,
+                        )[0].completion_token_ids
+                    )
+                )
+            assert len(seen) > 1, f"expected diverse Florence-2 samples (beams={beams})"
+        print("[OK] Florence-2 do_sample (greedy-limit parity + beams=1,3 sampling)")
+
         # Different images/lengths must batch to the same tokens as single runs.
         batch = [(torch.randn(3, 32, 32), None), (torch.randn(3, 40, 40), None)]
         singles = []

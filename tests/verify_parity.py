@@ -69,7 +69,7 @@ def _check_tokens(a, b, dtype):
     return f"{label} token differences ({message})"
 
 
-def bart(dtype, beams, max_tokens):
+def bart(dtype, beams, max_tokens, do_sample=False):
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
     llm = LLM(
@@ -79,6 +79,73 @@ def bart(dtype, beams, max_tokens):
         dtype=dtype,
     )
     tokenizer = AutoTokenizer.from_pretrained(BART)
+    requests = [Request(tokenizer(t, truncation=True)["input_ids"]) for t in BART_TEXTS]
+
+    if do_sample:
+        if beams == 1:
+            hf = AutoModelForSeq2SeqLM.from_pretrained(BART, dtype=dtype).eval()
+            greedy_sample = SamplingParams(
+                max_tokens=max_tokens,
+                num_beams=1,
+                do_sample=True,
+                top_k=1,
+                top_p=1.0,
+                min_length=max_tokens + 1,
+                length_penalty=2.0,
+                no_repeat_ngram_size=3,
+            )
+            ours = [
+                o.completion_token_ids
+                for o in llm.generate(requests, sampling_params=greedy_sample)
+            ]
+            enc = tokenizer(BART_TEXTS, return_tensors="pt", padding=True)
+            with torch.no_grad():
+                ref = hf.generate(
+                    **enc,
+                    max_new_tokens=max_tokens,
+                    min_new_tokens=max_tokens,
+                    num_beams=1,
+                    do_sample=False,
+                    length_penalty=2.0,
+                    no_repeat_ngram_size=3,
+                )
+            ref = [row.tolist()[1:] for row in ref]
+            for i, (a, b) in enumerate(zip(ours, ref)):
+                print(f"[{_check_tokens(a, b, dtype)}] bart do_sample top_k=1 seq={i}")
+
+        sample_params = SamplingParams(
+            max_tokens=max_tokens,
+            num_beams=beams,
+            do_sample=True,
+            temperature=0.8,
+            top_k=50,
+            top_p=0.9,
+            min_p=0.05,
+            min_length=max_tokens + 1,
+            length_penalty=2.0,
+            no_repeat_ngram_size=3,
+        )
+        torch.manual_seed(0)
+        run_a = [
+            o.completion_token_ids
+            for o in llm.generate(requests, sampling_params=sample_params)
+        ]
+        torch.manual_seed(0)
+        run_b = [
+            o.completion_token_ids
+            for o in llm.generate(requests, sampling_params=sample_params)
+        ]
+        assert run_a == run_b, "seeded do_sample run was not deterministic"
+        assert all(len(toks) == max_tokens for toks in run_a)
+        torch.manual_seed(1)
+        run_c = [
+            o.completion_token_ids
+            for o in llm.generate(requests, sampling_params=sample_params)
+        ]
+        assert run_c != run_a, "different seeds produced identical BART samples"
+        print(f"[OK] bart do_sample beams={beams} deterministic + diverse")
+        return
+
     hf = AutoModelForSeq2SeqLM.from_pretrained(BART, dtype=dtype).eval()
 
     params = SamplingParams(
@@ -88,7 +155,6 @@ def bart(dtype, beams, max_tokens):
         length_penalty=2.0,
         no_repeat_ngram_size=3,
     )
-    requests = [Request(tokenizer(t, truncation=True)["input_ids"]) for t in BART_TEXTS]
     ours = [
         o.completion_token_ids for o in llm.generate(requests, sampling_params=params)
     ]
@@ -110,7 +176,7 @@ def bart(dtype, beams, max_tokens):
         print(f"[{_check_tokens(a, b, dtype)}] bart beams={beams} seq={i}")
 
 
-def florence(dtype, beams, max_tokens):
+def florence(dtype, beams, max_tokens, do_sample=False):
     from transformers import AutoProcessor
     from transformers import Florence2ForConditionalGeneration as HFFlorence2
 
@@ -122,7 +188,6 @@ def florence(dtype, beams, max_tokens):
         dtype=dtype,
     )
     processor = AutoProcessor.from_pretrained(FLORENCE)
-    hf = HFFlorence2.from_pretrained(FLORENCE, dtype=dtype).eval()
 
     requests = []
     for prompt in FLORENCE_PROMPTS:
@@ -130,6 +195,66 @@ def florence(dtype, beams, max_tokens):
         requests.append(
             Request(inputs["input_ids"][0].tolist(), inputs["pixel_values"][0])
         )
+
+    if do_sample:
+        if beams == 1:
+            hf = HFFlorence2.from_pretrained(FLORENCE, dtype=dtype).eval()
+            greedy_sample = SamplingParams(
+                max_tokens=max_tokens,
+                num_beams=1,
+                do_sample=True,
+                top_k=1,
+                top_p=1.0,
+                eos_token_id=llm.eos_token_id,
+            )
+            ours = [
+                o.completion_token_ids for o in llm.generate(requests, greedy_sample)
+            ]
+            inputs = processor(
+                text=FLORENCE_PROMPTS,
+                images=[image] * len(FLORENCE_PROMPTS),
+                padding=True,
+                return_tensors="pt",
+            )
+            pad = processor.tokenizer.pad_token_id
+            with torch.no_grad():
+                out = hf.generate(
+                    **inputs,
+                    max_new_tokens=max_tokens,
+                    num_beams=1,
+                    do_sample=False,
+                )
+            ref = []
+            for row in out:
+                toks = row.tolist()[1:]
+                while toks and toks[-1] == pad:
+                    toks.pop()
+                ref.append(toks)
+            for i, (a, b) in enumerate(zip(ours, ref)):
+                print(
+                    f"[{_check_tokens(a, b, dtype)}] florence do_sample top_k=1 seq={i}"
+                )
+
+        sample_params = SamplingParams(
+            max_tokens=max_tokens,
+            num_beams=beams,
+            do_sample=True,
+            temperature=0.8,
+            top_k=50,
+            top_p=0.9,
+            min_p=0.05,
+            eos_token_id=llm.eos_token_id,
+        )
+        torch.manual_seed(0)
+        run_a = [o.completion_token_ids for o in llm.generate(requests, sample_params)]
+        torch.manual_seed(0)
+        run_b = [o.completion_token_ids for o in llm.generate(requests, sample_params)]
+        assert run_a == run_b, "seeded Florence-2 do_sample run was not deterministic"
+        assert all(len(toks) > 0 for toks in run_a)
+        print(f"[OK] florence do_sample beams={beams} deterministic")
+        return
+
+    hf = HFFlorence2.from_pretrained(FLORENCE, dtype=dtype).eval()
 
     params = SamplingParams(
         max_tokens=max_tokens,
@@ -170,6 +295,7 @@ def main():
         "--dtype", default="bfloat16", choices=["float32", "bfloat16", "float16"]
     )
     ap.add_argument("--max-tokens", type=int, default=32)
+    ap.add_argument("--do-sample", action="store_true")
     ap.add_argument("--kind", default=None, help=argparse.SUPPRESS)  # internal
     ap.add_argument("--beams", type=int, default=0, help=argparse.SUPPRESS)  # internal
     args = ap.parse_args()
@@ -187,6 +313,7 @@ def main():
                 f"--max-tokens={args.max_tokens}",
                 f"--kind={kind}",
                 f"--beams={beams}",
+                *(["--do-sample"] if args.do_sample else []),
             ]
             env = dict(
                 os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(__file__))
@@ -197,7 +324,7 @@ def main():
 
     print(f"== {args.dtype} ==", flush=True)
     phase = bart if args.kind == "bart" else florence
-    phase(dtype, args.beams, args.max_tokens)
+    phase(dtype, args.beams, args.max_tokens, do_sample=args.do_sample)
 
 
 if __name__ == "__main__":

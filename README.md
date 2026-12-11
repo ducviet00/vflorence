@@ -11,7 +11,7 @@ A small CPU inference engine for **BART** and **Florence-2**. The code is easy t
 
 ## Features
 
-* **Fast offline CPU inference**: paged KV cache, continuous batching, greedy search and beam search.
+* **Fast offline CPU inference**: paged KV cache, continuous batching, greedy search, beam search, and sample decoding (`do_sample=True` with `temperature`, `top_k`, `top_p`, `min_p`; as in vLLM, `temperature=0` falls back to greedy and `top_k <= 0` turns `top_k` off).
 * **Small codebase**: PyTorch and the [vllm-cpu-attention](https://github.com/ducviet00/vllm-cpu-attention) kernels only.
 * **Two models, one engine**: BART for summaries, Florence-2 for vision-language tasks.
 * **FP32, BF16, and FP16**: `torch.compile` with frozen weights (oneDNN / ACL) and SIMD/AMX paged attention.
@@ -339,6 +339,7 @@ uv run tests/test_parity.py            # vs transformers, tiny random BART
 uv run tests/test_florence2.py         # vs transformers, tiny random Florence-2
 uv run tests/test_beam.py              # beam candidate selection
 uv run tests/test_logits_processor.py  # LogitsProcessor parity vs transformers
+uv run tests/test_sampler.py           # sampler warper parity, statistics, and safety vs transformers
 uv run tests/test_engine.py            # lifetime, cache budgets, validation, loading
 uv run tests/test_benchmarks.py        # benchmark helpers
 uv run tests/verify_parity.py          # real checkpoints (BART + Florence-2)

@@ -461,6 +461,40 @@ def test_bart_aoti_fp32():
                 for o in aoti.generate(reqs, params, use_tqdm=False)
             ]
             assert ref == got, f"BART AOTI mismatch: ref={ref} got={got}"
+        # Existing .pt2 bundles support do_sample=True with zero re-export (exact match vs eager).
+        for params in (
+            SamplingParams(max_tokens=8, num_beams=1, do_sample=True, top_k=1),
+            SamplingParams(
+                max_tokens=8,
+                num_beams=1,
+                do_sample=True,
+                temperature=0.8,
+                top_k=20,
+                top_p=0.9,
+                min_p=0.05,
+            ),
+            SamplingParams(
+                max_tokens=8,
+                num_beams=3,
+                do_sample=True,
+                temperature=0.8,
+                top_k=20,
+                top_p=0.9,
+            ),
+        ):
+            torch.manual_seed(99)
+            ref = [
+                o.completion_token_ids
+                for o in eager.generate(reqs, params, use_tqdm=False)
+            ]
+            torch.manual_seed(99)
+            got = [
+                o.completion_token_ids
+                for o in aoti.generate(reqs, params, use_tqdm=False)
+            ]
+            assert ref == got, (
+                f"BART AOTI do_sample mismatch: {params} ref={ref} got={got}"
+            )
         _assert_raises(
             ValueError,
             "at least 1",
@@ -468,7 +502,7 @@ def test_bart_aoti_fp32():
             Request([]),
             SamplingParams(max_tokens=4),
         )
-        print("[OK] BART FP32 AOTI exact parity (greedy + beams=3)")
+        print("[OK] BART FP32 AOTI exact parity (greedy + beams=3 + do_sample)")
 
 
 def test_s3_cache_helper():

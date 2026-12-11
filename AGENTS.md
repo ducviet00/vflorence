@@ -12,7 +12,7 @@ encoder-decoder decoding on CPU:
 - **Continuous batching** (requests join/leave the running batch freely).
 - **No padding** — attention is per-sequence, so variable-length prompts and
   batches waste no compute.
-- **Greedy and beam search** on top of the same paged cache.
+- **Greedy, beam search, and sample decoding** (`do_sample=True` with `temperature`, `top_k`, `top_p`, `min_p`, for both `num_beams=1` and `num_beams>1`; `temperature=0` falls back to greedy and `top_k <= 0` turns `top_k` off, as in vLLM) on top of the same paged cache.
 - **FP32, BF16, and FP16** (`torch.float32`, `torch.bfloat16`, `torch.float16`).
 - **Frozen `torch.compile` on CPU** paired with [`vllm-cpu-attention`](https://github.com/ducviet00/vllm-cpu-attention) (`vllm_cpu_attn`). One dynamic graph covers decoder + lm head and one the encoder; Inductor weight-freezing packs the GEMMs of the frozen graphs (§4 lists which) into oneDNN's blocked layouts (BF16 `avx512_core_bf16` / AMX on modern x86, ACL on aarch64), while decoder self- and cross-attention run through opaque `torch.library.custom_op`s backed by `vllm_cpu_attn`. On x86 BF16 the decode graph also compiles with `mode="max-autotune"` (Inductor's C++ GEMM template where it beats oneDNN).
 
@@ -30,7 +30,7 @@ placeholders; the decoder is unchanged.
 
 ### Non-goals / do not add without discussion
 
-- **CPU only** (`float32`, `bfloat16`, and `float16`), **BART and Florence-2 only**, **greedy and beam search only** (no multinomial sampling, no CUDA).
+- **CPU only** (`float32`, `bfloat16`, and `float16`), **BART and Florence-2 only** (no CUDA).
 - No quantization, prefix caching or chunked prefill.
 - **Single external kernel**: [`vllm-cpu-attention`](https://github.com/ducviet00/vllm-cpu-attention) (`vllm_cpu_attn`), wrapped in `vflorence/layers/attention.py`. Do not add other external kernels or fallback backends without explicit approval.
 
@@ -52,16 +52,17 @@ vflorence/
   __init__.py          package exports (LLM, Request, RequestOut, SamplingParams)
   config.py            Config (engine hyperparameters + HF/text/generation configs)
   llm.py               LLM facade (subclass of LLMEngine)
-  sampling_params.py   SamplingParams (greedy + beam search)
+  sampling_params.py   SamplingParams (greedy, beam search, and sampling)
   engine/
     sequence.py        Sequence
     block_manager.py   paged blocks: allocate / fork / copy-on-write / free
     scheduler.py       continuous batching
     model_runner.py    model weights, batching, KV cache, encoder caching, forward
-    llm_engine.py      LLMEngine, Request, RequestOut: step loop, greedy, beam search
+    llm_engine.py      LLMEngine, Request, RequestOut: step loop, greedy, sampling, beam search
   layers/
     attention.py       vllm_cpu_attn custom ops (decoder self/cross attention + staging)
     logits_processor.py  pure-torch LogitsProcessor (built once per generate)
+    sampler.py         fast CPU warpers (temperature/top_k/top_p/min_p) + multinomial / beam sampling
   models/
     bart.py            BART model (encoder / decoder / cross-attn)
     florence2.py       Florence-2 (vendored DaViT + projector + BART LM)
@@ -80,6 +81,7 @@ tests/test_beam.py
 tests/test_engine.py
 tests/test_benchmarks.py
 tests/test_logits_processor.py
+tests/test_sampler.py
 ```
 
 ## 4. How a step works
@@ -157,10 +159,15 @@ override.
 `ModelRunner._sample` runs `log_softmax` (beams only) and the logits processor
 once over the whole batch, with histories left-padded by -1 and true lengths
 passed in, so sequences of different decoder lengths share one call.
-`_beam_search` then runs one `topk` per row over the vocab, adds each beam's
-`cum_logprob` to those survivors only (it is constant per row, so a request's
-top K always lies within its rows' top K), and merges each request's rows in
-Python. `Scheduler._postprocess_beam` forks the surviving candidates.
+When `do_sample=False`, single-beam takes `argmax` and `_beam_search` runs one
+`topk` per row over the vocab, adds each beam's `cum_logprob` to those
+survivors only, and merges each request's rows in Python.
+When `do_sample=True`, `layers/sampler.py` applies HF's sampling warpers
+(`temperature`, `top_k`, `top_p`, `min_p`) in compact candidate space whenever
+possible, sampling via in-place `cumsum_` + `searchsorted` (`num_beams=1`),
+batched Gumbel-Top-K (`num_beams>1`, compact), or a per-request 2-level
+hierarchical block sampler (`num_beams>1`, full-vocab).
+`Scheduler._postprocess_beam` forks the surviving candidates.
 
 `models/bart.py` uses `F.scaled_dot_product_attention` for `BartEncoderSelfAttention`
 (dense, no cache) and calls the opaque `decoder_self_attention` and
@@ -230,6 +237,7 @@ PYTHONPATH=. $P tests/test_parity.py
 PYTHONPATH=. $P tests/test_florence2.py
 PYTHONPATH=. $P tests/test_beam.py
 PYTHONPATH=. $P tests/test_logits_processor.py
+PYTHONPATH=. $P tests/test_sampler.py
 PYTHONPATH=. $P tests/test_engine.py
 PYTHONPATH=. $P tests/test_benchmarks.py
 

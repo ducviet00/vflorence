@@ -89,8 +89,13 @@ class EngineTests(unittest.TestCase):
     def test_mixed_sampling_params_rejected(self):
         llm = self.engine(max_num_seqs=4)
         llm.add_request(REQUEST, SamplingParams(max_tokens=2))
-        with self.assertRaisesRegex(ValueError, "share the same SamplingParams"):
-            llm.add_request(REQUEST, SamplingParams(max_tokens=2, num_beams=2))
+        for bad in (
+            SamplingParams(max_tokens=2, num_beams=2),
+            SamplingParams(max_tokens=2, do_sample=True),
+            SamplingParams(max_tokens=2, temperature=0.7),
+        ):
+            with self.assertRaisesRegex(ValueError, "share the same SamplingParams"):
+                llm.add_request(REQUEST, bad)
         llm.add_request(REQUEST, SamplingParams(max_tokens=2))  # equal values are fine
         while not llm.is_finished():
             llm.step()
@@ -420,10 +425,112 @@ class EngineTests(unittest.TestCase):
             {"forced_bos_token_id": [1]},
             {"forced_eos_token_id": [2, -1]},
             {"early_stopping": "never"},
+            {"do_sample": 1},
+            {"do_sample": "true"},
+            {"temperature": -0.5, "do_sample": True},
+            {"temperature": float("inf"), "do_sample": True},
+            {"temperature": float("nan"), "do_sample": True},
+            {"temperature": True, "do_sample": True},
+            {"top_k": 1.5, "do_sample": True},
+            {"top_k": True, "do_sample": True},
+            {"top_p": -0.1, "do_sample": True},
+            {"top_p": 1.1, "do_sample": True},
+            {"top_p": float("nan"), "do_sample": True},
+            {"top_p": True, "do_sample": True},
+            {"min_p": -0.1, "do_sample": True},
+            {"min_p": 1.1, "do_sample": True},
+            {"min_p": float("inf"), "do_sample": True},
+            {"min_p": True, "do_sample": True},
+            {"forced_bos_token_id": 0, "suppress_tokens": [0]},
+            {"forced_eos_token_id": [2, 3], "suppress_tokens": [2, 3, 4]},
         ]
         for kwargs in invalid:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SamplingParams(**kwargs)
+        # Greedy ignores sampling fields, as in HF: a checkpoint's
+        # temperature=0.0 must not stop the engine from starting.
+        greedy = SamplingParams.from_generation_config(
+            GenerationConfig(do_sample=False, temperature=0.0, top_p=1.5)
+        )
+        self.assertFalse(greedy.do_sample)
+        self.assertFalse(SamplingParams(do_sample=True).with_defaults(greedy).do_sample)
+        with self.assertRaisesRegex(ValueError, "temperature"):
+            SamplingParams(do_sample=True, temperature=-1.0).with_defaults(greedy)
+        # Like vLLM: temperature 0 falls back to greedy, also when do_sample=True
+        # comes from the checkpoint, and top_k <= 0 turns top_k off.
+        self.assertFalse(SamplingParams(do_sample=True, temperature=0).do_sample)
+        sampling = SamplingParams.from_generation_config(
+            GenerationConfig(do_sample=True)
+        )
+        self.assertFalse(
+            SamplingParams(temperature=0.0).with_defaults(sampling).do_sample
+        )
+        self.assertTrue(
+            SamplingParams(temperature=0.5).with_defaults(sampling).do_sample
+        )
+        self.assertEqual(SamplingParams(do_sample=True, top_k=-1).top_k, -1)
+        # Partial overlap with forced_eos_token_id list is allowed (matches HF).
+        SamplingParams(forced_eos_token_id=[2, 3], suppress_tokens=[2])
+        SamplingParams(forced_eos_token_id=[], suppress_tokens=[2])
+
+    def test_sampling_defaults_overrides_and_runtime_safety(self):
+        # HF defaults: do_sample=False, temperature=1.0, top_k=50, top_p=1.0, min_p=0.0.
+        defaults = SamplingParams.from_generation_config(GenerationConfig())
+        self.assertEqual(
+            (
+                defaults.do_sample,
+                defaults.temperature,
+                defaults.top_k,
+                defaults.top_p,
+                defaults.min_p,
+            ),
+            (False, 1.0, 50, 1.0, 0.0),
+        )
+        ckpt_defaults = SamplingParams.from_generation_config(
+            GenerationConfig(
+                do_sample=True,
+                temperature=0.7,
+                top_k=20,
+                top_p=0.9,
+                min_p=0.05,
+                forced_bos_token_id=0,
+            )
+        )
+        # Explicit 0 overrides checkpoint top_k and min_p to disabled.
+        overridden = SamplingParams(top_k=0, min_p=0.0).with_defaults(ckpt_defaults)
+        self.assertEqual((overridden.top_k, overridden.min_p), (0, 0.0))
+        self.assertEqual(
+            (overridden.do_sample, overridden.temperature, overridden.top_p),
+            (True, 0.7, 0.9),
+        )
+        # Inherited forced_bos conflicting with user suppress_tokens is rejected on merge.
+        with self.assertRaisesRegex(ValueError, "forced_bos_token_id"):
+            SamplingParams(suppress_tokens=[0]).with_defaults(ckpt_defaults)
+
+        # Warmup must not touch global RNG even if a checkpoint ships do_sample=True.
+        llm = self.engine(max_num_seqs=2)
+        llm.config.generation_config.do_sample = True
+        torch.manual_seed(123)
+        rng_before = torch.get_rng_state()
+        llm.runner._warmup()
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng_before))
+        self.assert_clean(llm)
+
+        # Runtime all--inf exhaustion (no_repeat_ngram_size=1 past vocab=32) completes safely.
+        for num_beams in (1, 2):
+            params = SamplingParams(
+                max_tokens=36,
+                num_beams=num_beams,
+                do_sample=True,
+                no_repeat_ngram_size=1,
+                eos_token_id=[],
+                temperature=0.8,
+                top_k=10,
+                top_p=0.9,
+            )
+            (out,) = llm.generate([REQUEST], params, use_tqdm=False)
+            self.assertEqual(len(out.completion_token_ids), 36)
+            self.assert_clean(llm)
 
     def test_missing_and_extra_weights_are_rejected(self):
         ref = HFBart(model().config)

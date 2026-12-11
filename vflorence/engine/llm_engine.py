@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class LLMEngine:
-    """Step-level execution engine driving scheduling, forward passes, greedy, and beam search."""
+    """Step-level execution engine driving scheduling, forward passes, greedy, sampling, and beam search."""
 
     def __init__(self, model: str, **kwargs):
         config = Config(model, **kwargs)

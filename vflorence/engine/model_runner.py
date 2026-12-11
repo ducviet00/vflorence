@@ -12,6 +12,7 @@ import vllm_cpu_attn
 from ..config import AARCH64, Config, should_freeze
 from ..layers import attention
 from ..layers.logits_processor import LogitsProcessor
+from ..layers.sampler import sample_beams, sample_tokens
 from ..sampling_params import SamplingParams
 from ..utils.context import set_context
 from ..utils.loader import load_hf_weights
@@ -180,6 +181,8 @@ class ModelRunner:
         params = SamplingParams.from_generation_config(
             config.generation_config, text.eos_token_id
         )
+        # Warmup only compiles model graphs; never draw from global RNG during __init__.
+        params.do_sample = False
         encoder_ids = [text.eos_token_id] * min(2, config.max_encoder_len)
         pixel_values = None
         # shortcut: a Florence-2 engine warms up only image requests (its usual load);
@@ -413,7 +416,7 @@ class ModelRunner:
         return self._logits_processor
 
     def _sample(self, seqs, logits):
-        """Apply LogitsProcessor; return a token id per seq (greedy) or {request_id: candidates} (beam)."""
+        """Apply LogitsProcessor; return a token id per seq (num_beams=1) or {request_id: candidates} (beam)."""
         sampling_params = seqs[0].sampling_params
         logits_processor = self._get_logits_processor(sampling_params)
         # Some rules (repetition, min length, ...) need each sequence's token history.
@@ -435,18 +438,22 @@ class ModelRunner:
             scores,
             torch.tensor(lengths, dtype=torch.long),
         )
-        # Greedy takes the best token per row; beam search keeps top-k candidates for the scheduler.
+        # Single-beam selects one token per row; beam search returns top-K / sampled candidates.
         if sampling_params.num_beams == 1:
+            if sampling_params.do_sample:
+                return sample_tokens(scores, sampling_params)
             return scores.argmax(dim=-1).tolist()
         return self._beam_search(seqs, scores, sampling_params)
 
     def _beam_search(self, seqs, scores, sampling_params) -> dict[int, list]:
-        """Return each request's top-k (parent, token_id, cum_logprob) candidates.
+        """Return each request's top-k or sampled (parent, token_id, cum_logprob) candidates.
         scores holds processed log-probs, one row per seq.
         """
         # Keep top K = max(2, 1 + n_eos_tokens) * num_beams continuations.
         n_eos_tokens = len(sampling_params.eos_ids())
         beams_to_keep = max(2, 1 + n_eos_tokens) * sampling_params.num_beams
+        if sampling_params.do_sample:
+            return sample_beams(seqs, scores, sampling_params, beams_to_keep)
         # topk each row over the vocab, then add cum_logprob to the survivors only.
         top_scores, top_ids = torch.topk(
             scores, min(beams_to_keep, scores.shape[-1]), dim=-1

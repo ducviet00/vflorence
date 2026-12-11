@@ -46,6 +46,16 @@ def main():
     llm.generate(batch_reqs, SamplingParams(max_tokens=4, num_beams=2), use_tqdm=False)
     # Equal lengths: one batched encoder forward.
     llm.generate([text_req] * 3, SamplingParams(max_tokens=4), use_tqdm=False)
+    llm.generate(
+        text_req,
+        SamplingParams(max_tokens=4, do_sample=True, temperature=0.8, top_k=10),
+        use_tqdm=False,
+    )
+    llm.generate(
+        batch_reqs,
+        SamplingParams(max_tokens=4, num_beams=2, do_sample=True, top_k=10, top_p=0.9),
+        use_tqdm=False,
+    )
     llm.add_request(
         text_req, SamplingParams(max_tokens=2)
     )  # the step() API, no generate
@@ -86,6 +96,64 @@ def main():
         for i, (b, s) in enumerate(zip(batched, single)):
             assert b == s, (beams, i, b, s)
             print(f"[OK] batch-vs-single beams={beams} seq={i}: {b!r}")
+
+    # Sample decoding (do_sample=True): greedy-limit parity vs HF, determinism,
+    # cross-seed diversity, forced BOS/EOS + early_stopping, compact & full-vocab paths.
+    with torch.no_grad():
+        greedy_ref = hf.generate(
+            **inputs, max_new_tokens=12, num_beams=1, do_sample=False
+        )[0].tolist()[1:]
+    for label, sp_kwargs in (
+        ("top_k=1", {"top_k": 1, "top_p": 1.0, "min_p": 0.0}),
+        ("top_p=0.0", {"top_k": 0, "top_p": 0.0, "min_p": 0.0}),
+        ("min_p=1.0", {"top_k": 0, "top_p": 1.0, "min_p": 1.0}),
+    ):
+        params = SamplingParams(
+            max_tokens=12, num_beams=1, do_sample=True, temperature=0.8, **sp_kwargs
+        )
+        got = llm.generate(text_req, params, use_tqdm=False)[0].completion_token_ids
+        assert got == greedy_ref, (label, got, greedy_ref)
+    print("[OK] do_sample greedy-limit parity vs HF (top_k=1, top_p=0.0, min_p=1.0)")
+
+    for beams, top_k in ((1, 10), (1, 0), (2, 10), (4, 10), (2, 0)):
+        params = SamplingParams(
+            max_tokens=12,
+            num_beams=beams,
+            do_sample=True,
+            temperature=0.9,
+            top_k=top_k,
+            top_p=0.95,
+            min_p=0.02,
+            forced_bos_token_id=0,
+            forced_eos_token_id=config.eos_token_id,
+            early_stopping=True,
+        )
+        torch.manual_seed(42)
+        run_a = [
+            o.completion_token_ids
+            for o in llm.generate(batch_reqs, params, use_tqdm=False)
+        ]
+        torch.manual_seed(42)
+        run_b = [
+            o.completion_token_ids
+            for o in llm.generate(batch_reqs, params, use_tqdm=False)
+        ]
+        assert run_a == run_b, (beams, top_k, run_a, run_b)
+        assert all(seq and seq[0] == 0 for seq in run_a), (beams, top_k, run_a)
+        seen = {tuple(run_a[0])}
+        for seed in range(1, 8):
+            torch.manual_seed(seed)
+            seen.add(
+                tuple(
+                    llm.generate(text_req, params, use_tqdm=False)[
+                        0
+                    ].completion_token_ids
+                )
+            )
+        assert len(seen) > 1, (
+            f"expected diverse samples for beams={beams} top_k={top_k}"
+        )
+    print("[OK] do_sample FP32 determinism, diversity, forced BOS/EOS (beams=1,2,4)")
 
     # early_stopping: a small EOS bias plus min_length makes beams finish at
     # different steps, so True and False give different outputs here.
@@ -167,6 +235,27 @@ def main():
         for i, (b, s) in enumerate(zip(batched, single)):
             assert b == s, ("float16", beams, i, b, s)
             print(f"[OK] float16 batch-vs-single beams={beams} seq={i}: {b!r}")
+
+    # float16 sampling smoke (determinism + clean completion for beams=1 and beams=2).
+    for beams in (1, 2):
+        params = SamplingParams(
+            max_tokens=12,
+            num_beams=beams,
+            do_sample=True,
+            temperature=0.8,
+            top_k=10,
+            top_p=0.9,
+            min_p=0.05,
+        )
+        torch.manual_seed(7)
+        a = llm_fp16.generate(batch_reqs, params, use_tqdm=False)
+        torch.manual_seed(7)
+        b = llm_fp16.generate(batch_reqs, params, use_tqdm=False)
+        assert [o.completion_token_ids for o in a] == [
+            o.completion_token_ids for o in b
+        ]
+        assert all(len(o.completion_token_ids) > 0 for o in a)
+    print("[OK] float16 do_sample beams=1,2 determinism")
 
 
 if __name__ == "__main__":
